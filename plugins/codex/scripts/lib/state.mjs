@@ -12,8 +12,9 @@ const STATE_FILE_NAME = "state.json";
 const JOBS_DIR_NAME = "jobs";
 const MAX_JOBS = 50;
 const LOCK_RETRY_MS = 10;
-const LOCK_STALE_MS = 5000;
-const LOCK_TIMEOUT_MS = 10000;
+const LOCK_STALE_MS = 30000;
+// Longer than LOCK_STALE_MS, so an abandoned lock is reclaimed before anyone gives up.
+const LOCK_TIMEOUT_MS = 35000;
 const FILE_RETRY_ATTEMPTS = 50;
 // Windows reports these while another process briefly holds or replaces a file.
 const TRANSIENT_FILE_ERRORS = new Set(["EACCES", "EBUSY", "EPERM"]);
@@ -55,36 +56,65 @@ function isLockAbandoned(lockFile) {
   }
 }
 
+function tryCreateLock(lockFile) {
+  try {
+    fs.writeFileSync(lockFile, String(process.pid), { encoding: "utf8", flag: "wx" });
+    return true;
+  } catch (error) {
+    if (error?.code === "EEXIST" || (process.platform === "win32" && TRANSIENT_FILE_ERRORS.has(error?.code))) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+function releaseLock(lockFile) {
+  retryTransientFileErrors(() => {
+    // Another process may own the lock by now if this one was suspended past LOCK_STALE_MS.
+    if (fs.existsSync(lockFile) && fs.readFileSync(lockFile, "utf8") === String(process.pid)) {
+      fs.rmSync(lockFile, { force: true });
+    }
+  });
+}
+
+function reclaimAbandonedLock(lockFile) {
+  if (!isLockAbandoned(lockFile)) {
+    return;
+  }
+  // Only one process may reclaim at a time, or a second one could delete the lock the first just took.
+  const reclaimFile = `${lockFile}.reclaim`;
+  if (!tryCreateLock(reclaimFile)) {
+    if (isLockAbandoned(reclaimFile)) {
+      retryTransientFileErrors(() => fs.rmSync(reclaimFile, { force: true }));
+    }
+    return;
+  }
+  try {
+    if (isLockAbandoned(lockFile)) {
+      retryTransientFileErrors(() => fs.rmSync(lockFile, { force: true }));
+    }
+  } finally {
+    releaseLock(reclaimFile);
+  }
+}
+
 function withStateLock(cwd, fn) {
   ensureStateDir(cwd);
   const lockFile = `${resolveStateFile(cwd)}.lock`;
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
 
-  for (;;) {
-    try {
-      fs.writeFileSync(lockFile, String(process.pid), { encoding: "utf8", flag: "wx" });
-      break;
-    } catch (error) {
-      const contended =
-        error?.code === "EEXIST" || (process.platform === "win32" && TRANSIENT_FILE_ERRORS.has(error?.code));
-      if (!contended) {
-        throw error;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for the Codex job state lock: ${lockFile}`, { cause: error });
-      }
-      if (isLockAbandoned(lockFile)) {
-        fs.rmSync(lockFile, { force: true });
-      } else {
-        sleepSync(LOCK_RETRY_MS);
-      }
+  while (!tryCreateLock(lockFile)) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for the Codex job state lock: ${lockFile}`);
     }
+    reclaimAbandonedLock(lockFile);
+    sleepSync(LOCK_RETRY_MS);
   }
 
   try {
     return fn();
   } finally {
-    retryTransientFileErrors(() => fs.rmSync(lockFile, { force: true }));
+    releaseLock(lockFile);
   }
 }
 
@@ -109,7 +139,20 @@ function defaultState() {
   };
 }
 
+// Finding the workspace root starts git, which is slow on Windows and must not happen under the lock.
+const stateDirCache = new Map();
+
 export function resolveStateDir(cwd) {
+  const cacheKey = JSON.stringify([cwd, process.env[PLUGIN_DATA_ENV] ?? null]);
+  let stateDir = stateDirCache.get(cacheKey);
+  if (!stateDir) {
+    stateDir = computeStateDir(cwd);
+    stateDirCache.set(cacheKey, stateDir);
+  }
+  return stateDir;
+}
+
+function computeStateDir(cwd) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   let canonicalWorkspaceRoot = workspaceRoot;
   try {

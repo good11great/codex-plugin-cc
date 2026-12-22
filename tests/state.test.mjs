@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 
-import { makeTempDir } from "./helpers.mjs";
+import { makeTempDir, run, writeExecutable } from "./helpers.mjs";
 import {
   listJobs,
   resolveJobFile,
@@ -160,3 +160,40 @@ test("updateState recovers from a lock left by a crashed process", () => {
   assert.equal(listJobs(workspace)[0].status, "completed");
   assert.equal(fs.existsSync(lockFile), false);
 });
+
+test("updateState takes over at once from a lock owner that no longer exists", () => {
+  const workspace = makeTempDir();
+  upsertJob(workspace, { id: "task-1", status: "running" });
+  const lockFile = `${resolveStateFile(workspace)}.lock`;
+  fs.writeFileSync(lockFile, String(run(process.execPath, ["-e", ""]).pid), "utf8");
+
+  const startedAt = Date.now();
+  upsertJob(workspace, { id: "task-1", status: "completed" });
+
+  assert.equal(listJobs(workspace)[0].status, "completed");
+  assert.ok(Date.now() - startedAt < 5000);
+});
+
+test(
+  "job updates look up the workspace root only once per process",
+  { skip: process.platform === "win32" ? "needs a stubbed git" : false },
+  () => {
+    const workspace = makeTempDir();
+    const binDir = makeTempDir();
+    const callLog = path.join(binDir, "calls");
+    writeExecutable(path.join(binDir, "git"), `#!/bin/sh\necho call >> "${callLog}"\nexit 128\n`);
+    const stateModule = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url).href;
+    const script = `
+      const { upsertJob } = await import(${JSON.stringify(stateModule)});
+      upsertJob(process.argv[1], { id: "task-1", status: "running" });
+      upsertJob(process.argv[1], { id: "task-1", status: "completed" });
+    `;
+
+    const result = run(process.execPath, ["--input-type=module", "-e", script, workspace], {
+      env: { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}` }
+    });
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(callLog, "utf8"), "call\n");
+  }
+);
