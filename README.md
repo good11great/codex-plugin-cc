@@ -222,6 +222,8 @@ Examples:
 Checks whether Codex is installed and authenticated.
 If Codex is missing and npm is available, it can offer to install Codex for you.
 
+On Windows, it also checks whether a [Codex sandbox is configured](#codex-cannot-read-or-write-files-on-windows).
+
 You can also use `/codex:setup` to manage the optional review gate.
 
 #### Enabling review gate
@@ -290,6 +292,24 @@ Check out the Codex docs for more [configuration options](https://developers.ope
 Delegated tasks and any [stop gate](#what-does-the-review-gate-do) run can also be directly resumed inside Codex by running `codex resume` either with the specific session ID you received from running `/codex:result` or `/codex:status` or by selecting it from the list.
 
 This way you can review the Codex work or continue the work there.
+
+## Troubleshooting
+
+### Codex cannot read or write files on Windows
+
+If no Windows sandbox is configured, Codex refuses the commands this plugin asks it to run. `/codex:setup` reports this as `windows sandbox: not configured`. To fix it, add this to `~/.codex/config.toml` (create the file if it does not exist), then rerun `/codex:setup`:
+
+```toml
+[windows]
+sandbox = "elevated" # or "unelevated"
+```
+
+- `elevated` is the stronger option and needs administrator approval once.
+- `unelevated` needs no administrator approval, but has weaker network isolation and cannot enforce denied read paths.
+
+Either value lets Codex run sandboxed commands that can read files on your PC. Reviews stay read-only, and `/codex:rescue` can also write inside the workspace. Neither value grants full access. The setting applies to every Codex session that uses this config, and the plugin never changes it for you.
+
+Newer Windows 11 builds may also support `mxc`, which Codex recommends where available. See the [Codex Windows sandbox docs](https://developers.openai.com/codex/windows).
 
 ## FAQ
 

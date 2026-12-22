@@ -975,6 +975,59 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   }
 }
 
+const WINDOWS_SANDBOX_DETAILS = {
+  ready: "ready",
+  configured: "configured",
+  missing: "not configured; Codex blocks file reads and writes requested by this plugin",
+  "setup-incomplete": "elevated sandbox setup is not finished",
+  unknown: "could not be determined"
+};
+
+function buildWindowsSandboxStatus(status, mode = null) {
+  const detail = WINDOWS_SANDBOX_DETAILS[status];
+  return { status, mode, detail: mode ? `${detail} (${mode})` : detail };
+}
+
+/**
+ * Reports whether Codex has a usable Windows sandbox. Returns null on other platforms.
+ * Never changes the user's Codex configuration.
+ */
+export async function getWindowsSandboxStatus(cwd, options = {}) {
+  if ((options.platform ?? process.platform) !== "win32") {
+    return null;
+  }
+
+  let client = null;
+  try {
+    client = await CodexAppServerClient.connect(cwd, {
+      env: options.env,
+      reuseExistingBroker: true
+    });
+    const configResponse = await client.request("config/read", { includeLayers: false, cwd });
+    const windowsConfig = /** @type {{ sandbox?: unknown } | null | undefined} */ (configResponse?.config?.windows);
+    const mode = typeof windowsConfig?.sandbox === "string" ? windowsConfig.sandbox : null;
+    // Older Codex versions do not support this request.
+    const readiness = await client.request("windowsSandbox/readiness", undefined).catch(() => null);
+
+    if (readiness?.status === "ready") {
+      return buildWindowsSandboxStatus("ready", mode);
+    }
+    if (readiness?.status === "updateRequired") {
+      return buildWindowsSandboxStatus("setup-incomplete", mode);
+    }
+    // A shared runtime reports readiness from the config it started with, while
+    // config/read reloads it, so an explicit mode wins over "notConfigured".
+    if (mode) {
+      return buildWindowsSandboxStatus("configured", mode);
+    }
+    return buildWindowsSandboxStatus(readiness?.status === "notConfigured" ? "missing" : "unknown");
+  } catch {
+    return buildWindowsSandboxStatus("unknown");
+  } finally {
+    await client?.close().catch(() => {});
+  }
+}
+
 export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
   if (!threadId || !turnId) {
     return {

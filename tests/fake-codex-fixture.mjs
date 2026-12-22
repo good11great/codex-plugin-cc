@@ -15,6 +15,8 @@ const readline = require("node:readline");
 
 	const STATE_PATH = ${JSON.stringify(statePath)};
 	const BEHAVIOR = ${JSON.stringify(behavior)};
+	// Windows sandbox answers for the setup check, e.g. {"mode":"unelevated","readiness":"ready"}.
+	const WINDOWS_SANDBOX = JSON.parse(process.env.FAKE_CODEX_WINDOWS_SANDBOX || "null");
 	const interruptibleTurns = new Map();
 
 	function loadState() {
@@ -302,7 +304,20 @@ rl.on("line", (line) => {
         if (BEHAVIOR === "config-read-fails") {
           throw new Error("config/read failed for cwd");
         }
-        send({ id: message.id, result: buildConfigReadResult() });
+        {
+          const result = buildConfigReadResult();
+          if (WINDOWS_SANDBOX?.mode) {
+            result.config.windows = { sandbox: WINDOWS_SANDBOX.mode };
+          }
+          send({ id: message.id, result });
+        }
+        break;
+
+      case "windowsSandbox/readiness":
+        if (!WINDOWS_SANDBOX?.readiness) {
+          throw new Error("unknown variant windowsSandbox/readiness");
+        }
+        send({ id: message.id, result: { status: WINDOWS_SANDBOX.readiness } });
         break;
 
       case "thread/start": {

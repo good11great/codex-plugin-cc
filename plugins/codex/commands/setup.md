@@ -35,3 +35,4 @@ Output rules:
 - Present the final setup output to the user.
 - If installation was skipped, present the original setup output.
 - If Codex is installed but not authenticated, preserve the guidance to run `!codex login`.
+- If `windowsSandbox.status` is `missing` or `setup-incomplete`, present its guidance from `nextSteps` in full, including what the setting allows. Do not edit the user's `config.toml` as part of this command.

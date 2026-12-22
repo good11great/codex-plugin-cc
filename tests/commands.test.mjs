@@ -223,3 +223,14 @@ test("setup command can offer Codex install and still points users to codex logi
   assert.match(readme, /\/codex:setup --enable-review-gate/);
   assert.match(readme, /\/codex:setup --disable-review-gate/);
 });
+
+test("setup command and README explain the Windows sandbox fix without auto-editing config", () => {
+  const setup = read("commands/setup.md");
+  const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
+
+  assert.match(setup, /windowsSandbox/);
+  assert.match(setup, /Do not edit .*config\.toml/i);
+  assert.match(readme, /### Codex cannot read or write files on Windows/);
+  assert.match(readme, /\[windows\]\nsandbox = "elevated"/);
+  assert.match(readme, /unelevated/);
+});
