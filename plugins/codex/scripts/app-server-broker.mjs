@@ -99,7 +99,13 @@ async function main() {
     }
   }
 
+  let shuttingDown = false;
+
   async function shutdown(server) {
+    if (shuttingDown) {
+      return new Promise(() => {});
+    }
+    shuttingDown = true;
     for (const socket of sockets) {
       socket.end();
     }
@@ -241,6 +247,12 @@ async function main() {
   process.on("SIGINT", async () => {
     await shutdown(server);
     process.exit(0);
+  });
+
+  // Without its app-server the broker can only leave connected clients waiting forever.
+  void appClient.exitPromise.then(async () => {
+    await shutdown(server);
+    process.exit(1);
   });
 
   server.listen(listenTarget.path);

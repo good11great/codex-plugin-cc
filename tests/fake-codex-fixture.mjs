@@ -585,7 +585,13 @@ rl.on("line", (line) => {
           }
         ];
 
-	        if (BEHAVIOR === "interruptible-slow-task") {
+	        if (BEHAVIOR === "exit-mid-turn" || BEHAVIOR === "exit-after-final-answer") {
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          if (BEHAVIOR === "exit-after-final-answer") {
+	            send({ method: "item/completed", params: { threadId: thread.id, turnId, item: items[0].completed } });
+	          }
+	          setTimeout(() => process.exit(1), 50);
+	        } else if (BEHAVIOR === "interruptible-slow-task") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          const timer = setTimeout(() => {
 	            if (!interruptibleTurns.has(turnId)) {

@@ -393,6 +393,23 @@ function scheduleInferredCompletion(state) {
   state.completionTimer.unref?.();
 }
 
+function settleTurnOnConnectionClose(state, client) {
+  if (state.completed) {
+    return;
+  }
+  // Keep the process alive briefly so output buffered before the exit can still arrive.
+  setTimeout(() => {
+    if (state.completed) {
+      return;
+    }
+    if (state.finalAnswerSeen && state.pendingCollaborations.size === 0 && state.activeSubagentTurns.size === 0) {
+      completeTurn(state, null, { inferred: true });
+      return;
+    }
+    state.rejectCompletion(client.exitError ?? new Error("Codex app-server connection closed before the turn completed."));
+  }, 250);
+}
+
 function belongsToTurn(state, message) {
   const messageThreadId = extractThreadId(message);
   if (!messageThreadId || !state.threadIds.has(messageThreadId)) {
@@ -603,6 +620,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
       completeTurn(state, response.turn);
     }
 
+    void client.exitPromise.then(() => settleTurnOnConnectionClose(state, client));
     return await state.completion;
   } finally {
     clearCompletionTimer(state);

@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { initGitRepo, makeTempDir, run, writeExecutable } from "./helpers.mjs";
 import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
@@ -969,6 +969,43 @@ test("task --background enqueues a detached worker and exposes per-job status", 
   assert.match(resultPayload.storedJob.rendered, /Handled the requested task/);
 });
 
+for (const transport of ["direct", "broker"]) {
+  for (const behavior of ["exit-mid-turn", "exit-after-final-answer"]) {
+    test(`task leaves the running state when Codex exits (${behavior}, ${transport})`, (t) => {
+      const repo = makeTempDir();
+      const binDir = makeTempDir();
+      installFakeCodex(binDir, behavior);
+      initGitRepo(repo);
+      const env = buildEnv(binDir);
+      if (transport === "direct") {
+        env.CODEX_COMPANION_APP_SERVER_ENDPOINT = `unix:${path.join(binDir, "missing.sock")}`;
+      }
+      t.after(() => {
+        run("node", [SESSION_HOOK, "SessionEnd"], {
+          cwd: repo,
+          env,
+          input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo })
+        });
+      });
+
+      const launched = run("node", [SCRIPT, "task", "--background", "--json", "check the task"], { cwd: repo, env });
+      assert.equal(launched.status, 0, launched.stderr);
+      const { jobId } = JSON.parse(launched.stdout);
+      const waited = run("node", [SCRIPT, "status", jobId, "--wait", "--timeout-ms", "5000", "--json"], {
+        cwd: repo,
+        env
+      });
+      assert.equal(waited.status, 0, waited.stderr);
+
+      const { job } = JSON.parse(waited.stdout);
+      // The final answer already arrived in one case, so that work counts as done.
+      assert.equal(job.status, behavior === "exit-after-final-answer" ? "completed" : "failed");
+      assert.equal(job.pid, null);
+      assert.ok(job.threadId);
+    });
+  }
+}
+
 test("review rejects focus text because it is native-review only", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
@@ -1633,6 +1670,110 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
   assert.equal(stored.status, "cancelled");
   assert.match(fs.readFileSync(logFile, "utf8"), /Cancelled by user/);
 });
+
+// Runs the companion as if on Korean Windows: platform is win32 and taskkill is a localized stub.
+function buildKoreanWindowsEnv(env, { taskkillStatus, taskkillOutput }) {
+  const stubDir = makeTempDir();
+  writeExecutable(
+    path.join(stubDir, "taskkill"),
+    `#!/usr/bin/env node\nprocess.stderr.write(${JSON.stringify(taskkillOutput)});\nprocess.exit(${taskkillStatus});\n`
+  );
+  const preload = path.join(stubDir, "win32.cjs");
+  fs.writeFileSync(preload, 'Object.defineProperty(process, "platform", { value: "win32" });\n', "utf8");
+  return {
+    ...env,
+    PATH: `${stubDir}${path.delimiter}${env.PATH}`,
+    SHELL: "/bin/sh",
+    NODE_OPTIONS: `--require ${preload}`
+  };
+}
+
+function markLatestJobStuck(repo, pid) {
+  const stateDir = resolveStateDir(repo);
+  const stateFile = path.join(stateDir, "state.json");
+  const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  const job = state.jobs[0];
+  Object.assign(job, { status: "running", phase: "finalizing", pid });
+  delete job.completedAt;
+  fs.writeFileSync(stateFile, JSON.stringify(state), "utf8");
+  const jobFile = path.join(stateDir, "jobs", `${job.id}.json`);
+  const stored = JSON.parse(fs.readFileSync(jobFile, "utf8"));
+  fs.writeFileSync(jobFile, JSON.stringify({ ...stored, ...job }), "utf8");
+  return {
+    id: job.id,
+    read: () => ({
+      indexed: JSON.parse(fs.readFileSync(stateFile, "utf8")).jobs.find((candidate) => candidate.id === job.id),
+      stored: JSON.parse(fs.readFileSync(jobFile, "utf8"))
+    })
+  };
+}
+
+function setupFinishedTask() {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  // An unreachable broker endpoint forces direct app-server transport.
+  const env = { ...buildEnv(binDir), CODEX_COMPANION_APP_SERVER_ENDPOINT: `unix:${path.join(binDir, "missing.sock")}` };
+  const first = run("node", [SCRIPT, "task", "initial task"], { cwd: repo, env });
+  assert.equal(first.status, 0, first.stderr);
+  return { repo, env };
+}
+
+test("cancel clears a stuck job whose process is gone on Korean Windows and unblocks --resume", () => {
+  const { repo, env } = setupFinishedTask();
+  const exited = run(process.execPath, ["-e", ""]);
+  const stuck = markLatestJobStuck(repo, exited.pid);
+
+  const blocked = run("node", [SCRIPT, "task", "--resume", "follow up"], { cwd: repo, env });
+  assert.equal(blocked.status, 1);
+  assert.match(blocked.stderr, new RegExp(`Task ${stuck.id} is still running`));
+
+  const cancelEnv =
+    process.platform === "win32"
+      ? env
+      : buildKoreanWindowsEnv(env, {
+          taskkillStatus: 128,
+          taskkillOutput: `오류: 프로세스 "${exited.pid}"을(를) 찾을 수 없습니다.`
+        });
+  const cancel = run("node", [SCRIPT, "cancel", stuck.id, "--json"], { cwd: repo, env: cancelEnv });
+  assert.equal(cancel.status, 0, cancel.stderr);
+
+  const { indexed, stored } = stuck.read();
+  for (const record of [indexed, stored]) {
+    assert.equal(record.status, "cancelled");
+    assert.equal(record.phase, "cancelled");
+    assert.equal(record.pid, null);
+  }
+
+  const resumed = run("node", [SCRIPT, "task", "--resume", "follow up"], { cwd: repo, env });
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.match(resumed.stdout, /Resumed the prior run/);
+});
+
+test(
+  "cancel keeps the job running when Windows cannot terminate its live process",
+  { skip: process.platform === "win32" ? "needs a stubbed taskkill" : false },
+  (t) => {
+    const { repo, env } = setupFinishedTask();
+    const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    t.after(() => sleeper.kill());
+    const stuck = markLatestJobStuck(repo, sleeper.pid);
+
+    const cancel = run("node", [SCRIPT, "cancel", stuck.id, "--json"], {
+      cwd: repo,
+      env: buildKoreanWindowsEnv(env, { taskkillStatus: 1, taskkillOutput: "오류: 액세스가 거부되었습니다." })
+    });
+
+    assert.equal(cancel.status, 1);
+    assert.match(cancel.stderr, /taskkill/);
+    process.kill(sleeper.pid, 0);
+    const { indexed, stored } = stuck.read();
+    assert.equal(indexed.status, "running");
+    assert.equal(indexed.pid, sleeper.pid);
+    assert.equal(stored.status, "running");
+  }
+);
 
 test("cancel without a job id ignores active jobs from other Claude sessions", () => {
   const workspace = makeTempDir();
