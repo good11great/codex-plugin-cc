@@ -50,8 +50,14 @@ export function binaryAvailable(command, versionArgs = ["--version"], options = 
   return { available: true, detail: result.stdout.trim() || result.stderr.trim() || "ok" };
 }
 
-function looksLikeMissingProcessMessage(text) {
-  return /not found|no running instance|cannot find|does not exist|no such process/i.test(text);
+function isProcessGone(pid, killImpl) {
+  try {
+    killImpl(pid, 0);
+    return false;
+  } catch (error) {
+    // Anything other than ESRCH (for example EPERM) means the process still exists.
+    return error?.code === "ESRCH";
+  }
 }
 
 export function terminateProcessTree(pid, options = {}) {
@@ -66,15 +72,17 @@ export function terminateProcessTree(pid, options = {}) {
   if (platform === "win32") {
     const result = runCommandImpl("taskkill", ["/PID", String(pid), "/T", "/F"], {
       cwd: options.cwd,
-      env: options.env
+      env: options.env,
+      // Git Bash would rewrite /PID, /T and /F into file paths.
+      shell: false
     });
 
     if (!result.error && result.status === 0) {
       return { attempted: true, delivered: true, method: "taskkill", result };
     }
 
-    const combinedOutput = `${result.stderr}\n${result.stdout}`.trim();
-    if (!result.error && looksLikeMissingProcessMessage(combinedOutput)) {
+    // taskkill output is localized, so ask the OS whether the process still exists.
+    if (!result.error && isProcessGone(pid, killImpl)) {
       return { attempted: true, delivered: false, method: "taskkill", result };
     }
 
