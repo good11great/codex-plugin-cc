@@ -136,6 +136,90 @@ test("setup reports not ready when app-server config read fails", () => {
   assert.match(payload.auth.detail, /config\/read failed for cwd/);
 });
 
+function runSetupOnPlatform(platform, windowsSandbox, args = []) {
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const preload = path.join(binDir, "platform.cjs");
+  fs.writeFileSync(preload, `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });\n`);
+
+  const result = run(process.execPath, ["--require", preload, SCRIPT, "setup", ...args], {
+    cwd: ROOT,
+    env: {
+      ...buildEnv(binDir),
+      // The plugin spawns through a shell on win32; SHELL keeps that working on POSIX test hosts.
+      ...(process.platform === "win32" ? {} : { SHELL: "/bin/sh" }),
+      FAKE_CODEX_WINDOWS_SANDBOX: JSON.stringify(windowsSandbox)
+    }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+}
+
+test("setup on Windows flags a missing sandbox setting and explains the fix", () => {
+  const payload = JSON.parse(runSetupOnPlatform("win32", { mode: null, readiness: "notConfigured" }, ["--json"]));
+
+  assert.equal(payload.codex.available, true);
+  assert.equal(payload.auth.loggedIn, true);
+  assert.equal(payload.windowsSandbox.status, "missing");
+  assert.equal(payload.ready, false);
+  const steps = payload.nextSteps.join("\n");
+  assert.match(steps, /config\.toml/);
+  assert.match(steps, /\[windows\]/);
+  assert.match(steps, /sandbox = "elevated"/);
+  assert.match(steps, /sandbox = "unelevated"/);
+  assert.match(steps, /does not grant full access/i);
+});
+
+test("setup on Windows is ready when a sandbox mode is configured", () => {
+  const payload = JSON.parse(runSetupOnPlatform("win32", { mode: "unelevated", readiness: "ready" }, ["--json"]));
+
+  assert.equal(payload.windowsSandbox.status, "ready");
+  assert.equal(payload.windowsSandbox.mode, "unelevated");
+  assert.equal(payload.ready, true);
+  assert.doesNotMatch(payload.nextSteps.join("\n"), /config\.toml/);
+});
+
+test("setup on Windows trusts the current config over a stale shared runtime", () => {
+  const payload = JSON.parse(runSetupOnPlatform("win32", { mode: "unelevated", readiness: "notConfigured" }, ["--json"]));
+
+  assert.equal(payload.windowsSandbox.status, "configured");
+  assert.equal(payload.ready, true);
+});
+
+test("setup on Windows accepts a sandbox Codex selects without windows.sandbox", () => {
+  const payload = JSON.parse(runSetupOnPlatform("win32", { mode: null, readiness: "ready" }, ["--json"]));
+
+  assert.equal(payload.windowsSandbox.status, "ready");
+  assert.equal(payload.ready, true);
+});
+
+test("setup on Windows points out unfinished elevated sandbox setup", () => {
+  const payload = JSON.parse(runSetupOnPlatform("win32", { mode: "elevated", readiness: "updateRequired" }, ["--json"]));
+
+  assert.equal(payload.windowsSandbox.status, "setup-incomplete");
+  assert.equal(payload.ready, true);
+  assert.match(payload.nextSteps.join("\n"), /administrator/i);
+});
+
+test("setup on Windows does not guess when Codex cannot report sandbox readiness", () => {
+  const payload = JSON.parse(runSetupOnPlatform("win32", null, ["--json"]));
+
+  assert.equal(payload.windowsSandbox.status, "unknown");
+  assert.equal(payload.ready, true);
+});
+
+test("setup renders the Windows sandbox check only on Windows", () => {
+  const missing = { mode: null, readiness: "notConfigured" };
+
+  assert.match(runSetupOnPlatform("win32", missing), /^- windows sandbox: not configured/m);
+  for (const platform of ["linux", "darwin"]) {
+    const payload = JSON.parse(runSetupOnPlatform(platform, missing, ["--json"]));
+    assert.equal("windowsSandbox" in payload, false);
+    assert.equal(payload.ready, true);
+    assert.doesNotMatch(runSetupOnPlatform(platform, missing), /windows|config\.toml/i);
+  }
+});
+
 test("review renders a no-findings result from app-server review/start", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();

@@ -14,6 +14,7 @@ import {
     getCodexAuthStatus,
     getCodexAvailability,
     getSessionRuntimeStatus,
+    getWindowsSandboxStatus,
     importExternalAgentSession,
     interruptAppServerTurn,
     parseStructuredOutput,
@@ -179,12 +180,28 @@ function firstMeaningfulLine(text, fallback) {
   return line ?? fallback;
 }
 
+function buildWindowsSandboxNextSteps(windowsSandbox) {
+  if (windowsSandbox?.status === "missing") {
+    return [
+      'Add `[windows]` with `sandbox = "elevated"` on the next line to `~/.codex/config.toml` (create the file if it does not exist), then rerun `/codex:setup`. `elevated` is the stronger option and needs administrator approval once. If that is blocked, use `sandbox = "unelevated"`, which needs no administrator approval but has weaker network isolation and cannot enforce denied read paths.',
+      "What this allows: Codex can run commands as sandboxed processes that can read files on this PC. Reviews stay read-only, and `/codex:rescue` can also write inside the workspace. It does not grant full access. The setting applies to every Codex session that uses this config."
+    ];
+  }
+  if (windowsSandbox?.status === "setup-incomplete") {
+    return [
+      'Finish the elevated Windows sandbox setup: run `codex` in a terminal and approve the administrator prompt. If your PC blocks it, set `sandbox = "unelevated"` under `[windows]` in `~/.codex/config.toml`, which has weaker network isolation and cannot enforce denied read paths.'
+    ];
+  }
+  return [];
+}
+
 async function buildSetupReport(cwd, actionsTaken = []) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const nodeStatus = binaryAvailable("node", ["--version"], { cwd });
   const npmStatus = binaryAvailable("npm", ["--version"], { cwd });
   const codexStatus = getCodexAvailability(cwd);
   const authStatus = await getCodexAuthStatus(cwd);
+  const windowsSandbox = codexStatus.available ? await getWindowsSandboxStatus(cwd) : null;
   const config = getConfig(workspaceRoot);
 
   const nextSteps = [];
@@ -195,16 +212,22 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     nextSteps.push("Run `!codex login`.");
     nextSteps.push("If browser login is blocked, retry with `!codex login --device-auth` or `!codex login --with-api-key`.");
   }
+  nextSteps.push(...buildWindowsSandboxNextSteps(windowsSandbox));
   if (!config.stopReviewGate) {
     nextSteps.push("Optional: run `/codex:setup --enable-review-gate` to require a fresh review before stop.");
   }
 
   return {
-    ready: nodeStatus.available && codexStatus.available && authStatus.loggedIn,
+    ready:
+      nodeStatus.available &&
+      codexStatus.available &&
+      authStatus.loggedIn &&
+      windowsSandbox?.status !== "missing",
     node: nodeStatus,
     npm: npmStatus,
     codex: codexStatus,
     auth: authStatus,
+    ...(windowsSandbox ? { windowsSandbox } : {}),
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
     reviewGateEnabled: Boolean(config.stopReviewGate),
     actionsTaken,

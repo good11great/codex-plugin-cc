@@ -6,6 +6,8 @@ import type {
   ServerNotification
 } from "../../.generated/app-server-types/index.js";
 import type {
+  ConfigReadParams,
+  ConfigReadResponse,
   ExternalAgentConfigImportParams,
   ExternalAgentConfigImportResponse,
   ReviewStartParams,
@@ -26,7 +28,8 @@ import type {
   TurnInterruptResponse,
   TurnStartParams,
   TurnStartResponse,
-  UserInput
+  UserInput,
+  WindowsSandboxReadinessResponse
 } from "../../.generated/app-server-types/v2/index.js";
 
 export type {
@@ -58,6 +61,8 @@ export interface CodexAppServerClientOptions {
 
 export interface AppServerMethodMap {
   initialize: { params: InitializeParams; result: InitializeResponse };
+  "config/read": { params: ConfigReadParams; result: ConfigReadResponse };
+  "windowsSandbox/readiness": { params: undefined; result: WindowsSandboxReadinessResponse };
   "externalAgentConfig/import": { params: ExternalAgentConfigImportParams; result: ExternalAgentConfigImportResponse };
   "thread/start": { params: ThreadStartParams; result: ThreadStartResponse };
   "thread/resume": { params: ThreadResumeParams; result: ThreadResumeResponse };
