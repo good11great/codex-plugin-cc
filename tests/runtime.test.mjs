@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -1683,6 +1684,8 @@ function buildKoreanWindowsEnv(env, { taskkillStatus, taskkillOutput }) {
   return {
     ...env,
     PATH: `${stubDir}${path.delimiter}${env.PATH}`,
+    // os.tmpdir() reads TEMP on win32; keep the state directory where the test wrote it.
+    TEMP: os.tmpdir(),
     SHELL: "/bin/sh",
     NODE_OPTIONS: `--require ${preload}`
   };
