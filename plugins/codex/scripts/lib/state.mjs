@@ -11,9 +11,92 @@ const FALLBACK_STATE_ROOT_DIR = path.join(os.tmpdir(), "codex-companion");
 const STATE_FILE_NAME = "state.json";
 const JOBS_DIR_NAME = "jobs";
 const MAX_JOBS = 50;
+const LOCK_RETRY_MS = 10;
+const LOCK_STALE_MS = 5000;
+const LOCK_TIMEOUT_MS = 10000;
+const FILE_RETRY_ATTEMPTS = 50;
+// Windows reports these while another process briefly holds or replaces a file.
+const TRANSIENT_FILE_ERRORS = new Set(["EACCES", "EBUSY", "EPERM"]);
 
 function nowIso() {
   return new Date().toISOString();
+}
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function retryTransientFileErrors(operation) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return operation();
+    } catch (error) {
+      if (process.platform !== "win32" || !TRANSIENT_FILE_ERRORS.has(error?.code) || attempt >= FILE_RETRY_ATTEMPTS) {
+        throw error;
+      }
+      sleepSync(LOCK_RETRY_MS);
+    }
+  }
+}
+
+function isLockAbandoned(lockFile) {
+  try {
+    if (Date.now() - fs.statSync(lockFile).mtimeMs > LOCK_STALE_MS) {
+      return true;
+    }
+    const ownerPid = Number(fs.readFileSync(lockFile, "utf8"));
+    if (!Number.isInteger(ownerPid) || ownerPid <= 0) {
+      return false;
+    }
+    process.kill(ownerPid, 0);
+    return false;
+  } catch (error) {
+    return error?.code === "ESRCH";
+  }
+}
+
+function withStateLock(cwd, fn) {
+  ensureStateDir(cwd);
+  const lockFile = `${resolveStateFile(cwd)}.lock`;
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+
+  for (;;) {
+    try {
+      fs.writeFileSync(lockFile, String(process.pid), { encoding: "utf8", flag: "wx" });
+      break;
+    } catch (error) {
+      const contended =
+        error?.code === "EEXIST" || (process.platform === "win32" && TRANSIENT_FILE_ERRORS.has(error?.code));
+      if (!contended) {
+        throw error;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for the Codex job state lock: ${lockFile}`, { cause: error });
+      }
+      if (isLockAbandoned(lockFile)) {
+        fs.rmSync(lockFile, { force: true });
+      } else {
+        sleepSync(LOCK_RETRY_MS);
+      }
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    retryTransientFileErrors(() => fs.rmSync(lockFile, { force: true }));
+  }
+}
+
+function writeFileAtomic(filePath, contents) {
+  const tempFile = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tempFile, contents, "utf8");
+  try {
+    retryTransientFileErrors(() => fs.renameSync(tempFile, filePath));
+  } catch (error) {
+    fs.rmSync(tempFile, { force: true });
+    throw error;
+  }
 }
 
 function defaultState() {
@@ -61,8 +144,10 @@ export function loadState(cwd) {
     return defaultState();
   }
 
+  // A read failure must not look like an empty state, or the next save would drop every job.
+  const contents = retryTransientFileErrors(() => fs.readFileSync(stateFile, "utf8"));
   try {
-    const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    const parsed = JSON.parse(contents);
     return {
       ...defaultState(),
       ...parsed,
@@ -111,14 +196,16 @@ export function saveState(cwd, state) {
     removeFileIfExists(job.logFile);
   }
 
-  fs.writeFileSync(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`, "utf8");
+  writeFileAtomic(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`);
   return nextState;
 }
 
 export function updateState(cwd, mutate) {
-  const state = loadState(cwd);
-  mutate(state);
-  return saveState(cwd, state);
+  return withStateLock(cwd, () => {
+    const state = loadState(cwd);
+    mutate(state);
+    return saveState(cwd, state);
+  });
 }
 
 export function generateJobId(prefix = "job") {
@@ -166,7 +253,7 @@ export function getConfig(cwd) {
 export function writeJobFile(cwd, jobId, payload) {
   ensureStateDir(cwd);
   const jobFile = resolveJobFile(cwd, jobId);
-  fs.writeFileSync(jobFile, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  writeFileAtomic(jobFile, `${JSON.stringify(payload, null, 2)}\n`);
   return jobFile;
 }
 

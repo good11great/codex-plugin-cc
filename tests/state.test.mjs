@@ -3,9 +3,18 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 
 import { makeTempDir } from "./helpers.mjs";
-import { resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateFile, saveState } from "../plugins/codex/scripts/lib/state.mjs";
+import {
+  listJobs,
+  resolveJobFile,
+  resolveJobLogFile,
+  resolveStateDir,
+  resolveStateFile,
+  saveState,
+  upsertJob
+} from "../plugins/codex/scripts/lib/state.mjs";
 
 test("resolveStateDir uses a temp-backed per-workspace directory", () => {
   const workspace = makeTempDir();
@@ -102,4 +111,52 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
       .flatMap((jobId) => [`${jobId}.json`, `${jobId}.log`])
       .sort()
   );
+});
+
+test("concurrent processes do not overwrite each other's job updates", async () => {
+  const workspace = makeTempDir();
+  const stateModule = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url).href;
+  const worker = `
+    const { upsertJob } = await import(${JSON.stringify(stateModule)});
+    const [cwd, id] = process.argv.slice(1);
+    for (let step = 0; step < 25; step += 1) {
+      upsertJob(cwd, { id, status: "running", step });
+    }
+    upsertJob(cwd, { id, status: "completed" });
+  `;
+  const ids = Array.from({ length: 6 }, (_, index) => `task-${index}`);
+
+  const exits = await Promise.all(
+    ids.map(
+      (id) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, ["--input-type=module", "-e", worker, workspace, id], {
+            stdio: ["ignore", "ignore", "inherit"]
+          });
+          child.on("error", reject);
+          child.on("exit", resolve);
+        })
+    )
+  );
+
+  assert.deepEqual(exits, ids.map(() => 0));
+  const jobs = listJobs(workspace);
+  assert.deepEqual(
+    ids.map((id) => jobs.find((job) => job.id === id)?.status),
+    ids.map(() => "completed")
+  );
+});
+
+test("updateState recovers from a lock left by a crashed process", () => {
+  const workspace = makeTempDir();
+  upsertJob(workspace, { id: "task-1", status: "running" });
+  const lockFile = `${resolveStateFile(workspace)}.lock`;
+  fs.writeFileSync(lockFile, "", "utf8");
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(lockFile, old, old);
+
+  upsertJob(workspace, { id: "task-1", status: "completed" });
+
+  assert.equal(listJobs(workspace)[0].status, "completed");
+  assert.equal(fs.existsSync(lockFile), false);
 });
